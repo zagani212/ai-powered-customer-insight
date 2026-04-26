@@ -4,7 +4,7 @@ This project aims to process and clean e-commerce's data (orders, payments), tra
 
 # Goal 
 
-**Study and predict customer behavior**
+**Predict whether an order will be delivered late**
 
 # Stack
 We will use SnowFlake for data warehousing (Data Layer), AWS Sagemaker to train our LLM (Machine learning layer), and AWS Bedrock to create a generative AI (gen AI Layer)
@@ -37,7 +37,10 @@ For that you follow these steps :
             "Action": [
                 "s3:GetObject",
                 "s3:GetObjectVersion",
-                "s3:ListBucket"
+                "s3:ListBucket",
+                "s3:GetBucketLocation",
+                "s3:PutObject",
+                "s3:DeleteObject"
             ],
             "Resource": [
                 "S3_BUCKET_ARN",
@@ -239,21 +242,114 @@ JOIN order_items i ON o.order_id = i.order_id;
 
 6. Build ML-Ready table
 
-Let's build a table that will be used by our ML for learning. Our goal is to study customer behavior, we will create a table that will return for each customer, his `total_spent` on the website, `last_purshased_date`, `purshase_frequency` and `average_order_value`
+Let's build a table that will be used by our ML for learning.
 
 ```
-CREATE TABLE aggregated_features AS
+CREATE OR REPLACE TABLE order_delay_features AS
 SELECT
-    customer_id,
+    o.order_id,
+    o.customer_id,
 
-    SUM(payment_value) AS total_spent,
+    -- 🎯 LABEL
+    CASE 
+        WHEN MAX(o.order_delivered_customer_date) > MAX(o.order_estimated_delivery_date) THEN 1
+        ELSE 0
+    END AS is_delayed,
 
-    MAX(order_purchase_timestamp) AS last_purchase_date,
+    -- ⏱ Time features
+    DATEDIFF('hour', 
+        MAX(o.order_purchase_timestamp), 
+        MAX(o.order_approved_at)
+    ) AS approval_delay_hours,
 
-    COUNT(DISTINCT order_id) AS purchase_frequency,
+    DATEDIFF('hour', 
+        MAX(o.order_purchase_timestamp), 
+        MAX(o.order_delivered_carrier_date)
+    ) AS handling_time_hours,
 
-    AVG(payment_value) AS avg_order_value
+    DATEDIFF('hour', 
+        MAX(o.order_delivered_carrier_date), 
+        MAX(o.order_delivered_customer_date)
+    ) AS shipping_duration_hours,
 
-FROM transactions
-GROUP BY customer_id;
+    DATEDIFF('hour', 
+        MAX(o.order_purchase_timestamp), 
+        MAX(o.order_estimated_delivery_date)
+    ) AS estimated_delivery_time,
+
+    -- 💰 Aggregations (correct already)
+    SUM(i.price) AS total_price,
+    SUM(i.freight_value) AS total_freight,
+
+    -- 💳 Payment
+    MAX(p.payment_value) AS payment_value,
+    MAX(p.payment_installments) AS payment_installments,
+
+    CASE MAX(p.payment_type)
+        WHEN 'credit_card' THEN 0
+        WHEN 'boleto' THEN 1
+        WHEN 'voucher' THEN 2
+        WHEN 'debit_card' THEN 3
+    END AS payment_type_encoded
+
+FROM orders o
+JOIN order_items i ON o.order_id = i.order_id
+JOIN order_payments p ON o.order_id = p.order_id
+
+WHERE 
+    o.order_delivered_customer_date IS NOT NULL
+    AND o.order_estimated_delivery_date IS NOT NULL
+
+GROUP BY 
+    o.order_id, 
+    o.customer_id;
 ```
+
+7. Cleaning Data
+
+```
+DELETE FROM order_delay_features
+WHERE 
+    approval_delay_hours IS NULL
+    OR shipping_duration_hours IS NULL
+    OR estimated_delivery_time <= 0;
+```
+ 8. Export to S3
+
+```
+COPY INTO 's3://YOUR_BUCKET/delay_model_data/'
+FROM order_delay_features
+STORAGE_INTEGRATION = my_s3_integration
+FILE_FORMAT = (
+    TYPE = CSV
+    FIELD_OPTIONALLY_ENCLOSED_BY = '"'
+)
+HEADER = TRUE
+OVERWRITE = TRUE;
+ ```
+
+
+
+# Sage Maker
+
+Go to your AWS account and open a sageMaker studio
+
+![](./screenshoots/sage_mekr_setup.png)
+
+click on notebooks section from left panel and copy the sagemaker notebook to configure and train the ML
+
+ ![](./screenshoots/notebook.png) 
+
+
+# Bedrock
+
+Go to bedrock service on your AWS account
+
+click on playgrounf and select a model : ``Amazon : Nove Pro 1.0``
+
+![](./screenshoots/bedrock_select_model.png)
+
+and start chatting....
+
+
+![](./screenshoots/bedrock_chat.png)
